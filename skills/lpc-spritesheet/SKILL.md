@@ -1,0 +1,273 @@
+---
+name: lpc-spritesheet
+description: Use when setting up LPC (Liberated Pixel Cup) spritesheets in Godot — AnimatedSprite2D setup, AtlasTexture frame slicing, .tres generation from PNG uid, and hybrid manual/code workflows
+---
+
+# LPC Spritesheet Setup in Godot 4.3+
+
+All examples target Godot 4.3+ with no deprecated APIs.
+
+> **Related skills:** **animation-system** for AnimatedSprite2D playback logic and AnimationTree, **assets-pipeline** for PNG import settings and compression, **player-controller** for movement that drives animation state.
+
+---
+
+## 0. Pre-Flight: Verify PNG Dimensions Before Slicing
+
+**ALWAYS run this check on every PNG before writing any AtlasTexture region.**  
+Do not assume row count — even well-known animations may differ from the 4-row standard.
+
+```bash
+python3 -c "
+import struct
+with open('path/to/anim.png', 'rb') as f:
+    f.read(8); f.read(4); f.read(4)
+    w = struct.unpack('>I', f.read(4))[0]
+    h = struct.unpack('>I', f.read(4))[0]
+    print(f'width={w}  height={h}  rows={h//64}  cols={w//64}')
+"
+```
+
+**Row selection rule (2D side-scroller):**
+
+| rows value | row to use | reason |
+|-----------|-----------|--------|
+| 1         | 0         | only one row exists |
+| 2         | 1         | left-facing is index 1 (use flip_h) |
+| 4         | 3         | right-facing; flip_h handles left |
+
+> Using `y = row * 64` where `row ≥ rows` reads transparent pixels → character disappears.
+
+---
+
+## 1. LPC Format Overview
+
+Universal LPC Spritesheet Generator produces PNGs where:
+- **Most** animation files have **4 rows** (directions: ↑ ← ↓ →, index 0–3)
+- Every frame is **64 × 64 px**
+- Total width is always **832 px** (13 columns) regardless of actual frame count — unused columns are transparent
+- **Known single-row (1 row) animations: `hurt`, `climb`** — verify others with the pre-flight check above
+
+**Direction index for a 2D side-scroller (when rows = 4):**
+
+```
+Row 0 → Up
+Row 1 → Left
+Row 2 → Down
+Row 3 → Right  ← use this; flip_h handles left
+```
+
+**Standard frame counts per animation:**
+
+| Animation    | Frames | Rows | Loop  | FPS  |
+|-------------|--------|------|-------|------|
+| idle        | 2      | 4    | true  | 4.0  |
+| walk        | 9      | 4    | true  | 9.0  |
+| run         | 8      | 4    | true  | 10.0 |
+| jump        | 5      | 4    | false | 10.0 |
+| hurt        | 6      | **1**| false | 10.0 |
+| climb       | 6      | **1**| true  | 8.0  |
+| combat_idle | 2      | 4    | true  | 5.0  |
+| slash       | 6      | 4    | false | 12.0 |
+| 1h_slash    | 13     | 4    | false | 12.0 |
+| spellcast   | 7      | 4    | false | 8.0  |
+| shoot       | 13     | 4    | false | 13.0 |
+
+---
+
+## 2. Download Strategy
+
+Use **ZIP: Split by animation** (not the single Spritesheet PNG). Each file is named by animation, eliminating the need to know row offsets across a combined sheet.
+
+Place downloaded PNGs in `res://assets/characters/`.
+
+---
+
+## 3. Three Setup Approaches
+
+### Approach A — Editor UI (professional standard)
+
+1. **Run pre-flight check** (Section 0) to get actual `rows` and `cols`
+2. Select `AnimatedSprite2D` → Inspector → `Sprite Frames` → **New SpriteFrames**
+3. Bottom panel opens → click `+` to add animation → set name, FPS, loop
+4. Click **Add frames from sprite sheet** → select PNG
+5. Set grid: **Horizontal = 13, Vertical = `<rows from pre-flight>`** (size auto-becomes 64×64)
+6. Click the cells in the correct row → **Add N Frames**
+7. Save: Inspector → SpriteFrames dropdown → **Save As** → `res://assets/characters/player_frames.tres`
+
+Common mistakes:
+- Setting Horizontal = 2 (actual frame count) instead of 13 (grid columns) → cells are 416 px wide
+- Setting Vertical = 4 for a single-row PNG → wrong crop, transparent frames
+
+### Approach B — Programmatic (AI-collaboration / runtime)
+
+Row values must be confirmed by the pre-flight check (Section 0) before hardcoding:
+
+```gdscript
+func _build_sprite_frames() -> void:
+    var frames := SpriteFrames.new()
+    # row=3: 4-row PNG, right-facing  |  row=0: single-row PNG (hurt, climb, …)
+    _add_anim(frames, "idle",   "res://assets/characters/idle.png",    3, 2,  4.0, true)
+    _add_anim(frames, "walk",   "res://assets/characters/walk.png",    3, 9,  9.0, true)
+    _add_anim(frames, "jump",   "res://assets/characters/jump.png",    3, 5, 10.0, false)
+    _add_anim(frames, "hurt",   "res://assets/characters/hurt.png",    0, 6, 10.0, false)
+    _add_anim(frames, "climb",  "res://assets/characters/climb.png",   0, 6,  8.0, true)
+    sprite.sprite_frames = frames
+
+func _add_anim(frames: SpriteFrames, anim_name: String, path: String,
+        row: int, frame_count: int, fps: float, loop: bool) -> void:
+    var texture: Texture2D = load(path)
+    frames.add_animation(anim_name)
+    frames.set_animation_speed(anim_name, fps)
+    frames.set_animation_loop(anim_name, loop)
+    for i in frame_count:
+        var atlas := AtlasTexture.new()
+        atlas.atlas = texture
+        atlas.region = Rect2(i * 64, row * 64, 64, 64)
+        frames.add_frame(anim_name, atlas)
+```
+
+Trade-off: rebuilds every `_ready()` call; not previewable in editor.
+
+### Approach C — AI-generated .tres (best of both)
+
+Read each PNG's uid from its `.import` sidecar, then write the `.tres` directly. The result is a static resource file loadable in one line — no rebuild cost, previewable in editor.
+
+```bash
+# Extract uid for a PNG
+grep "^uid=" res://assets/characters/walk.png.import | cut -d'"' -f2
+```
+
+Load in code:
+```gdscript
+func _ready() -> void:
+    sprite.sprite_frames = load("res://assets/characters/player_frames.tres")
+    sprite.play("idle")
+```
+
+---
+
+## 4. .tres File Format
+
+A `SpriteFrames` resource file has three sections:
+
+```gdscript
+[gd_resource type="SpriteFrames" format=3 uid="uid://<tres-uid>"]
+
+# One entry per PNG referenced
+[ext_resource type="Texture2D" uid="uid://<png-uid>" path="res://assets/characters/walk.png" id="tex_walk"]
+
+# One entry per frame (AtlasTexture = one 64×64 crop)
+[sub_resource type="AtlasTexture" id="at_walk_0"]
+atlas = ExtResource("tex_walk")
+region = Rect2(0, 192, 64, 64)   # x=frame*64, y=row*64, w=64, h=64
+
+[sub_resource type="AtlasTexture" id="at_walk_1"]
+atlas = ExtResource("tex_walk")
+region = Rect2(64, 192, 64, 64)
+
+# Animation definitions
+[resource]
+animations = [{
+"frames": [{"duration": 1.0, "texture": SubResource("at_walk_0")},
+           {"duration": 1.0, "texture": SubResource("at_walk_1")}],
+"loop": true,
+"name": &"walk",
+"speed": 9.0
+}]
+```
+
+**uid rules:**
+- `.tres` uid: generate a new unique string (Godot assigns on first save)
+- PNG uid: read from `<name>.png.import` — **must match exactly** or Godot breaks the reference
+- `sub_resource` ids: any unique string within the file (e.g. `at_walk_0`)
+
+---
+
+## 5. Hybrid Approach — Manual .tres + Code Supplement
+
+When some animations are set up manually (e.g. `combat_idle`) and others programmatically:
+
+```gdscript
+func _build_sprite_frames() -> void:
+    # Load manual .tres (contains combat_idle)
+    var frames: SpriteFrames = load("res://assets/characters/player_frames.tres")
+    # Append remaining animations into the same container
+    _add_anim(frames, "idle", ...)
+    _add_anim(frames, "walk", ...)
+    sprite.sprite_frames = frames
+```
+
+The `.tres` must exist before the game runs or `load()` returns null.
+
+---
+
+## 6. Multiple .tres Files — Merge Pattern
+
+For large projects where animation sets are maintained separately:
+
+```gdscript
+func _build_sprite_frames() -> void:
+    var frames: SpriteFrames = load("res://assets/characters/combat.tres")
+    _merge(frames, load("res://assets/characters/movement.tres"))
+    _merge(frames, load("res://assets/characters/emote.tres"))
+    sprite.sprite_frames = frames
+
+func _merge(target: SpriteFrames, source: SpriteFrames) -> void:
+    for anim in source.get_animation_names():
+        target.add_animation(anim)
+        target.set_animation_speed(anim, source.get_animation_speed(anim))
+        target.set_animation_loop(anim, source.get_animation_loop(anim))
+        for i in source.get_frame_count(anim):
+            target.add_frame(anim, source.get_frame_texture(anim, i))
+```
+
+---
+
+## 7. Animation Playback
+
+```gdscript
+@onready var sprite: AnimatedSprite2D = $AnimatedSprite2D
+
+func _update_animation(direction: float) -> void:
+    if direction != 0.0:
+        sprite.flip_h = direction < 0.0   # no left-facing PNG needed
+
+    if not is_on_floor():
+        _play("jump")
+    elif direction != 0.0:
+        _play("walk")
+    else:
+        _play("idle")
+
+func _play(anim_name: String) -> void:
+    if sprite.animation != anim_name:     # guard prevents restart every frame
+        sprite.play(anim_name)
+```
+
+---
+
+## 8. Common Pitfalls
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| **Character invisible / disappears during animation** | Row index points beyond PNG height (e.g. y=192 on a 64px-tall file) | Run pre-flight check; use row=0 for single-row PNGs |
+| Grid cuts wrong — cells are 416 px wide | Horizontal set to frame count (2), not grid columns (13) | Set Horizontal = 13 |
+| `load()` returns null at runtime | `.tres` not saved before running | Save .tres in editor first |
+| Wrong direction shown | Row index off by one | Row 3 = East (right); verify in editor preview |
+| Manual .tres overwritten on run | Code calls `SpriteFrames.new()` unconditionally | Use `load()` then append, or remove `_build_sprite_frames()` entirely |
+| PNG uid mismatch in hand-written .tres | uid copied incorrectly from `.import` | Re-read `uid=` line from `.import` file |
+| `hurt` or `climb` animation shows wrong direction | These PNGs have only 1 row, not 4 | Use row = 0; pre-flight check confirms single-row status |
+
+---
+
+## 9. Implementation Checklist
+
+- [ ] **Pre-flight check run on every PNG** — actual `rows` and `cols` confirmed before writing any region
+- [ ] PNGs placed in `res://assets/characters/` and imported by Godot
+- [ ] Grid Horizontal = 13 (grid columns, not frame count); Vertical = **actual rows from pre-flight**
+- [ ] 4-row PNGs use row 3 (right-facing); `flip_h` handles left movement
+- [ ] Single-row PNGs (`hurt`, `climb`, others confirmed by pre-flight) use row 0
+- [ ] `.tres` saved before first game run if using `load()`
+- [ ] `_play()` guard prevents animation restart every frame
+- [ ] One-shot animations (jump, hurt, attack) have loop = false
+- [ ] Looping animations (idle, walk, run, climb) have loop = true

@@ -1,0 +1,8 @@
+{
+  "name": "lpc-spritesheet",
+  "description": "Skill for setting up LPC (Liberated Pixel Cup) spritesheets in Godot 4.3+ — AnimatedSprite2D setup, AtlasTexture frame slicing, .tres generation, and hybrid workflows",
+  "author": {
+    "name": "WeiWeiWesley",
+    "url": "https://github.com/WeiWeiWesley"
+  }
+}
