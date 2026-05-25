@@ -11,44 +11,53 @@ All examples target Godot 4.3+ with no deprecated APIs.
 
 ---
 
-## 0. Pre-Flight: Verify PNG Dimensions Before Slicing
+## 0. Pre-Flight: Measure Every PNG Before Slicing
 
-**ALWAYS run this check on every PNG before writing any AtlasTexture region.**  
-Do not assume row count — even well-known animations may differ from the 4-row standard.
+**ALWAYS run this on every PNG before writing any AtlasTexture region.**
 
 ```bash
-python3 -c "
-import struct
-with open('path/to/anim.png', 'rb') as f:
+python3 - <<'EOF'
+import struct, sys
+
+path = "path/to/anim.png"
+
+# Basic dimensions (no dependencies)
+with open(path, "rb") as f:
     f.read(8); f.read(4); f.read(4)
-    w = struct.unpack('>I', f.read(4))[0]
-    h = struct.unpack('>I', f.read(4))[0]
-    print(f'width={w}  height={h}  rows={h//64}  cols={w//64}')
-"
+    w = struct.unpack(">I", f.read(4))[0]
+    h = struct.unpack(">I", f.read(4))[0]
+rows, cols = h // 64, w // 64
+
+# Actual frame count (requires Pillow: pip install Pillow)
+try:
+    from PIL import Image
+    img = Image.open(path).convert("RGBA")
+    actual = 0
+    for col in range(cols):
+        strip = img.crop((col * 64, 0, col * 64 + 64, h))
+        if any(px[3] > 0 for px in strip.getdata()):
+            actual = col + 1
+    print(f"width={w}  height={h}  rows={rows}  actual_frames={actual}")
+except ImportError:
+    print(f"width={w}  height={h}  rows={rows}  cols={cols}  [Pillow missing: pip install Pillow]")
+EOF
 ```
 
-**Row selection rule (2D side-scroller):**
-
-| rows value | row to use | reason |
-|-----------|-----------|--------|
-| 1         | 0         | only one row exists |
-| 2         | 1         | left-facing is index 1 (use flip_h) |
-| 4         | 3         | right-facing; flip_h handles left |
-
-> Using `y = row * 64` where `row ≥ rows` reads transparent pixels → character disappears.
+Example output:
+```
+width=832  height=256  rows=4  actual_frames=8
+```
 
 ---
 
-## 1. LPC Format Overview
+## 1. LPC Format Rules
 
 Universal LPC Spritesheet Generator produces PNGs where:
-- **Most** animation files have **4 rows** (directions: ↑ ← ↓ →, index 0–3)
-- Every frame is **64 × 64 px**
+- Every **standard** frame is **64 × 64 px** (weapon oversize variants use 128 or 192 px — see Section 8)
 - Total width is always **832 px** (13 columns) regardless of actual frame count — unused columns are transparent
-- **Known single-row (1 row) animations: `hurt`, `climb`** — verify others with the pre-flight check above
+- Row count is the only structural variable: most animations have 4 rows, some have 1
 
-**Direction index for a 2D side-scroller (when rows = 4):**
-
+**Direction index (when rows = 4):**
 ```
 Row 0 → Up
 Row 1 → Left
@@ -56,27 +65,26 @@ Row 2 → Down
 Row 3 → Right  ← use this; flip_h handles left
 ```
 
-**Standard frame counts per animation:**
+> Using `y = row * 64` where `row ≥ rows` reads transparent pixels → character disappears.
 
-| Animation    | Frames | Rows | Loop  | FPS  |
-|-------------|--------|------|-------|------|
-| idle        | 2      | 4    | true  | 4.0  |
-| walk        | 9      | 4    | true  | 9.0  |
-| run         | 8      | 4    | true  | 10.0 |
-| jump        | 5      | 4    | false | 10.0 |
-| hurt        | 6      | **1**| false | 10.0 |
-| climb       | 6      | **1**| true  | 8.0  |
-| combat_idle | 2      | 4    | true  | 5.0  |
-| slash       | 6      | 4    | false | 12.0 |
-| 1h_slash    | 13     | 4    | false | 12.0 |
-| spellcast   | 7      | 4    | false | 8.0  |
-| shoot       | 13     | 4    | false | 13.0 |
+### Deriving animation properties from pre-flight output + filename
+
+No hardcoded frame table needed. Apply these four rules after running the pre-flight check:
+
+| Property | Rule |
+|----------|------|
+| `frame_count` | `actual_frames` from pre-flight (pixel scan) |
+| `row` | `0` if `rows == 1`, else `3` |
+| `loop` | `true` if filename contains any of: `idle`, `walk`, `run`, `climb`, `sit` — otherwise `false` |
+| `fps` | `float(actual_frames)` — one full cycle per second; **exception:** `idle` → `4.0`, `combat_idle` → `5.0` |
+
+These rules cover every animation the generator produces, including future additions.
 
 ---
 
 ## 2. Download Strategy
 
-Use **ZIP: Split by animation** (not the single Spritesheet PNG). Each file is named by animation, eliminating the need to know row offsets across a combined sheet.
+Use **ZIP: Split by animation** (not the single Spritesheet PNG). Each file is named by animation, making the filename-based rules above directly usable.
 
 Place downloaded PNGs in `res://assets/characters/`.
 
@@ -86,7 +94,7 @@ Place downloaded PNGs in `res://assets/characters/`.
 
 ### Approach A — Editor UI (professional standard)
 
-1. **Run pre-flight check** (Section 0) to get actual `rows` and `cols`
+1. **Run pre-flight check** (Section 0) to get actual `rows` and `actual_frames`
 2. Select `AnimatedSprite2D` → Inspector → `Sprite Frames` → **New SpriteFrames**
 3. Bottom panel opens → click `+` to add animation → set name, FPS, loop
 4. Click **Add frames from sprite sheet** → select PNG
@@ -95,22 +103,24 @@ Place downloaded PNGs in `res://assets/characters/`.
 7. Save: Inspector → SpriteFrames dropdown → **Save As** → `res://assets/characters/player_frames.tres`
 
 Common mistakes:
-- Setting Horizontal = 2 (actual frame count) instead of 13 (grid columns) → cells are 416 px wide
+- Setting Horizontal = actual_frames (e.g. 8) instead of 13 (grid columns) → cells are too wide
 - Setting Vertical = 4 for a single-row PNG → wrong crop, transparent frames
 
 ### Approach B — Programmatic (AI-collaboration / runtime)
 
-Row values must be confirmed by the pre-flight check (Section 0) before hardcoding:
+Apply Section 1 rules. Run pre-flight first, then fill in the values:
 
 ```gdscript
 func _build_sprite_frames() -> void:
     var frames := SpriteFrames.new()
-    # row=3: 4-row PNG, right-facing  |  row=0: single-row PNG (hurt, climb, …)
-    _add_anim(frames, "idle",   "res://assets/characters/idle.png",    3, 2,  4.0, true)
-    _add_anim(frames, "walk",   "res://assets/characters/walk.png",    3, 9,  9.0, true)
-    _add_anim(frames, "jump",   "res://assets/characters/jump.png",    3, 5, 10.0, false)
-    _add_anim(frames, "hurt",   "res://assets/characters/hurt.png",    0, 6, 10.0, false)
-    _add_anim(frames, "climb",  "res://assets/characters/climb.png",   0, 6,  8.0, true)
+    # row=3: 4-row PNG, right-facing  |  row=0: single-row PNG
+    # frame_count and fps come from pre-flight + filename rules (Section 1)
+    _add_anim(frames, "idle",   "res://assets/characters/idle.png",   3, 3,  4.0, true)
+    _add_anim(frames, "walk",   "res://assets/characters/walk.png",   3, 8,  8.0, true)
+    _add_anim(frames, "run",    "res://assets/characters/run.png",    3, 8,  8.0, true)
+    _add_anim(frames, "jump",   "res://assets/characters/jump.png",   3, 6,  6.0, false)
+    _add_anim(frames, "hurt",   "res://assets/characters/hurt.png",   0, 6,  6.0, false)
+    _add_anim(frames, "climb",  "res://assets/characters/climb.png",  0, 6,  6.0, true)
     sprite.sprite_frames = frames
 
 func _add_anim(frames: SpriteFrames, anim_name: String, path: String,
@@ -172,7 +182,7 @@ animations = [{
            {"duration": 1.0, "texture": SubResource("at_walk_1")}],
 "loop": true,
 "name": &"walk",
-"speed": 9.0
+"speed": 8.0
 }]
 ```
 
@@ -246,28 +256,48 @@ func _play(anim_name: String) -> void:
 
 ---
 
-## 8. Common Pitfalls
+## 8. Oversize Weapon Variants
+
+Some weapon layer PNGs use **128 px or 192 px** frames instead of 64 px. The pre-flight check will reveal this: if `width / 13` is not 64, the PNG is oversize.
+
+```bash
+# width=1664 → 1664/13=128 → 128px frames
+# width=2496 → 2496/13=192 → 192px frames
+```
+
+Update `_add_anim` for oversize frames:
+
+```gdscript
+# frame_size = 64, 128, or 192 — read from pre-flight
+atlas.region = Rect2(i * frame_size, row * frame_size, frame_size, frame_size)
+```
+
+The row and loop rules from Section 1 still apply. Only the frame size constant changes.
+
+---
+
+## 9. Common Pitfalls
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| **Character invisible / disappears during animation** | Row index points beyond PNG height (e.g. y=192 on a 64px-tall file) | Run pre-flight check; use row=0 for single-row PNGs |
-| Grid cuts wrong — cells are 416 px wide | Horizontal set to frame count (2), not grid columns (13) | Set Horizontal = 13 |
+| **Character invisible / disappears during animation** | Row index points beyond PNG height | Run pre-flight; use `row=0` for single-row PNGs |
+| Grid cuts wrong — cells are too wide | Horizontal set to frame count, not grid columns (13) | Set Horizontal = 13 |
 | `load()` returns null at runtime | `.tres` not saved before running | Save .tres in editor first |
 | Wrong direction shown | Row index off by one | Row 3 = East (right); verify in editor preview |
 | Manual .tres overwritten on run | Code calls `SpriteFrames.new()` unconditionally | Use `load()` then append, or remove `_build_sprite_frames()` entirely |
 | PNG uid mismatch in hand-written .tres | uid copied incorrectly from `.import` | Re-read `uid=` line from `.import` file |
-| `hurt` or `climb` animation shows wrong direction | These PNGs have only 1 row, not 4 | Use row = 0; pre-flight check confirms single-row status |
+| Weapon animation cuts wrong with 64 px region | PNG uses 128 or 192 px frames | Check `width / 13` from pre-flight; update frame_size |
 
 ---
 
-## 9. Implementation Checklist
+## 10. Implementation Checklist
 
-- [ ] **Pre-flight check run on every PNG** — actual `rows` and `cols` confirmed before writing any region
+- [ ] **Pre-flight run on every PNG** — `rows` and `actual_frames` confirmed before writing any region
 - [ ] PNGs placed in `res://assets/characters/` and imported by Godot
-- [ ] Grid Horizontal = 13 (grid columns, not frame count); Vertical = **actual rows from pre-flight**
+- [ ] Grid Horizontal = 13; Vertical = actual `rows` from pre-flight
+- [ ] `row`, `loop`, `fps` derived from Section 1 rules — not from a hardcoded table
 - [ ] 4-row PNGs use row 3 (right-facing); `flip_h` handles left movement
-- [ ] Single-row PNGs (`hurt`, `climb`, others confirmed by pre-flight) use row 0
+- [ ] Single-row PNGs (rows == 1) use row 0
+- [ ] Oversize PNGs (width / 13 ≠ 64) use the correct `frame_size`
 - [ ] `.tres` saved before first game run if using `load()`
 - [ ] `_play()` guard prevents animation restart every frame
-- [ ] One-shot animations (jump, hurt, attack) have loop = false
-- [ ] Looping animations (idle, walk, run, climb) have loop = true
